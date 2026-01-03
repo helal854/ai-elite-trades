@@ -242,7 +242,7 @@
 
 
 ## GitHub Upload
-- [ ] Initialize Git repository
-- [ ] Create .gitignore file
-- [ ] Create GitHub repository
-- [ ] Push code to GitHub
+- [x] Initialize Git repository
+- [x] Create .gitignore file
+- [x] Create GitHub repository
+- [x] Push code to GitHub
