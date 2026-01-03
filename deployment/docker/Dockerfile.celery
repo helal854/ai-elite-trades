@@ -1,0 +1,75 @@
+# =============================================================================
+# AI Elite Trades - Celery Workers Dockerfile
+# Production-ready for all Celery workers and Beat scheduler
+# =============================================================================
+
+# Stage 1: Builder
+FROM python:3.11-slim as builder
+
+WORKDIR /app
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies
+COPY backend/requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip wheel --no-cache-dir --wheel-dir /app/wheels -r requirements.txt
+
+# Stage 2: Production
+FROM python:3.11-slim as production
+
+# Labels
+LABEL maintainer="AI Elite Trades Team"
+LABEL version="1.0.0"
+LABEL description="Celery Workers for AI Elite Trades Platform"
+
+# Environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    APP_ENV=production \
+    C_FORCE_ROOT=false
+
+# Create non-root user
+RUN groupadd -r celerygroup && useradd -r -g celerygroup celeryuser
+
+WORKDIR /app
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Copy wheels from builder and install
+COPY --from=builder /app/wheels /wheels
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
+
+# Copy application code
+COPY backend/ /app/
+
+# Create necessary directories
+RUN mkdir -p /app/logs && \
+    chown -R celeryuser:celerygroup /app
+
+# Switch to non-root user
+USER celeryuser
+
+# Health check for Celery
+HEALTHCHECK --interval=60s --timeout=30s --start-period=10s --retries=3 \
+    CMD celery -A app.celery_app inspect ping -d celery@$HOSTNAME || exit 1
+
+# Default command (can be overridden in docker-compose)
+CMD ["celery", "-A", "app.celery_app", "worker", \
+     "--loglevel=info", \
+     "--concurrency=4", \
+     "--max-tasks-per-child=100", \
+     "--without-gossip", \
+     "--without-mingle", \
+     "--without-heartbeat"]

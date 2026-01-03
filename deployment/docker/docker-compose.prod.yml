@@ -1,0 +1,480 @@
+# =============================================================================
+# AI Elite Trades - Production Docker Compose
+# Complete orchestration for all services
+# =============================================================================
+
+version: '3.9'
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+networks:
+  elite_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+# =============================================================================
+# VOLUMES
+# =============================================================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  nginx_certs:
+    driver: local
+  nginx_logs:
+    driver: local
+  app_logs:
+    driver: local
+
+# =============================================================================
+# SERVICES
+# =============================================================================
+services:
+
+  # ===========================================================================
+  # DATABASE - PostgreSQL 15
+  # ===========================================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: elite_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-elite_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME:-elite_trades}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      elite_network:
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-elite_user} -d ${DB_NAME:-elite_trades}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+
+  # ===========================================================================
+  # CACHE - Redis 7
+  # ===========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: elite_redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    networks:
+      elite_network:
+        ipv4_address: 172.28.0.11
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # BACKEND - FastAPI
+  # ===========================================================================
+  backend:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.backend
+    container_name: elite_backend
+    restart: unless-stopped
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - JWT_SECRET=${JWT_SECRET}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - RAPIDAPI_KEY=${RAPIDAPI_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_SUPERGROUP_ID=${TELEGRAM_SUPERGROUP_ID}
+      - NOWPAYMENTS_API_KEY=${NOWPAYMENTS_API_KEY}
+      - NOWPAYMENTS_IPN_SECRET=${NOWPAYMENTS_IPN_SECRET}
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://admin.elitetrades.io}
+    volumes:
+      - app_logs:/app/logs
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      elite_network:
+        ipv4_address: 172.28.0.20
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+
+  # ===========================================================================
+  # FRONTEND - Next.js
+  # ===========================================================================
+  frontend:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.frontend
+    container_name: elite_frontend
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_API_URL=${API_URL:-https://api.elitetrades.io}
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      elite_network:
+        ipv4_address: 172.28.0.21
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # CELERY WORKER - Ingestion
+  # ===========================================================================
+  celery_ingestion:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_ingestion
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=ingestion
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=50
+      --hostname=ingestion@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - RAPIDAPI_KEY=${RAPIDAPI_KEY}
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # CELERY WORKER - Signal Engine
+  # ===========================================================================
+  celery_signal_engine:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_signal_engine
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=signal_engine
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=100
+      --hostname=signal_engine@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # CELERY WORKER - GPT Decision
+  # ===========================================================================
+  celery_gpt_decision:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_gpt_decision
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=gpt_decision
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=50
+      --hostname=gpt_decision@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # CELERY WORKER - Telegram Dispatcher
+  # ===========================================================================
+  celery_telegram:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_telegram
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=telegram
+      --loglevel=info
+      --concurrency=1
+      --max-tasks-per-child=100
+      --hostname=telegram@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_SUPERGROUP_ID=${TELEGRAM_SUPERGROUP_ID}
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+        reservations:
+          memory: 64M
+
+  # ===========================================================================
+  # CELERY WORKER - Market Data
+  # ===========================================================================
+  celery_market_data:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_market_data
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=market_data
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=100
+      --hostname=market_data@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+        reservations:
+          memory: 64M
+
+  # ===========================================================================
+  # CELERY WORKER - Trade Monitor
+  # ===========================================================================
+  celery_trade_monitor:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_trade_monitor
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app worker
+      --queues=trade_monitor
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=100
+      --hostname=trade_monitor@%h
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+        reservations:
+          memory: 64M
+
+  # ===========================================================================
+  # CELERY BEAT - Scheduler
+  # ===========================================================================
+  celery_beat:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile.celery
+    container_name: elite_celery_beat
+    restart: unless-stopped
+    command: >
+      celery -A app.celery_app beat
+      --loglevel=info
+      --scheduler=celery.beat:PersistentScheduler
+      --schedule=/app/celerybeat-schedule
+    environment:
+      - APP_ENV=production
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+    volumes:
+      - app_logs:/app/logs
+    networks:
+      - elite_network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+        reservations:
+          memory: 64M
+
+  # ===========================================================================
+  # NGINX - Reverse Proxy
+  # ===========================================================================
+  nginx:
+    image: nginx:alpine
+    container_name: elite_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx_certs:/etc/letsencrypt:ro
+      - nginx_logs:/var/log/nginx
+    networks:
+      elite_network:
+        ipv4_address: 172.28.0.2
+    depends_on:
+      - backend
+      - frontend
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+        reservations:
+          memory: 32M
+
+  # ===========================================================================
+  # CERTBOT - SSL Certificates
+  # ===========================================================================
+  certbot:
+    image: certbot/certbot
+    container_name: elite_certbot
+    volumes:
+      - nginx_certs:/etc/letsencrypt
+      - ../nginx/webroot:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+    networks:
+      - elite_network

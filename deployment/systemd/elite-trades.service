@@ -1,0 +1,59 @@
+# =============================================================================
+# AI Elite Trades - Systemd Service File
+# =============================================================================
+# Installation:
+#   sudo cp elite-trades.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable elite-trades
+#   sudo systemctl start elite-trades
+# =============================================================================
+
+[Unit]
+Description=AI Elite Trades Platform
+Documentation=https://github.com/elite-trades/docs
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/elite_trades
+
+# Environment
+Environment=COMPOSE_PROJECT_NAME=elite_trades
+EnvironmentFile=/opt/elite_trades/.env.production
+
+# Start command
+ExecStart=/usr/local/bin/docker-compose \
+    -f /opt/elite_trades/deployment/docker/docker-compose.prod.yml \
+    --env-file /opt/elite_trades/.env.production \
+    up -d
+
+# Stop command
+ExecStop=/usr/local/bin/docker-compose \
+    -f /opt/elite_trades/deployment/docker/docker-compose.prod.yml \
+    --env-file /opt/elite_trades/.env.production \
+    down
+
+# Reload command (for config changes)
+ExecReload=/usr/local/bin/docker-compose \
+    -f /opt/elite_trades/deployment/docker/docker-compose.prod.yml \
+    --env-file /opt/elite_trades/.env.production \
+    up -d --force-recreate
+
+# Restart policy
+Restart=on-failure
+RestartSec=30
+
+# Timeouts
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=elite-trades
+
+[Install]
+WantedBy=multi-user.target
